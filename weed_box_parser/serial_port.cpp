@@ -75,3 +75,11 @@ void SerialPort::close() {
         handle_ = INVALID_HANDLE_VALUE;
     }
 }
+
+bool SerialPort::sendSectorBits(std::uint8_t mask) {
+    if (handle_ == INVALID_HANDLE_VALUE || mask > 7) return false;
+    char line[] = "000\n";
+    for (unsigned i = 0; i < 3; ++i) line[i] += (mask >> i) & 1;
+    DWORD written = 0;
+    return WriteFile(handle_, line, 4, &written, nullptr) && written == 4;
+}

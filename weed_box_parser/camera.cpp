@@ -1,0 +1,240 @@
+#define NOMINMAX
+#include <dshow.h>
+#include "serial_port.h"
+#include <wrl/client.h>
+#include <cwctype>
+#include "controller_config.h"
+#include "sectors.h"
+#include "spray_zone.h"
+#include <opencv2/dnn.hpp>
+#include <opencv2/highgui.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/videoio.hpp>
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+#include <future>
+#include <chrono>
+#include <vector>
+
+struct Detection {
+    cv::Rect box;
+    bool weed;
+    float confidence;
+};
+struct Result {
+    cv::Size size;
+    unsigned mask = 0;
+    std::vector<Detection> detections;
+};
+
+static Result detect(const cv::Mat& frame, cv::dnn::Net& net, const Config& cfg) {
+    constexpr int size = 640;
+    const double scale = double(size) / std::max(frame.cols, frame.rows);
+    const int w = std::max(1, cvRound(frame.cols * scale));
+    const int h = std::max(1, cvRound(frame.rows * scale));
+    const int xpad = (size - w)/2, ypad = (size - h)/2;
+    cv::Mat padded(size, size, CV_8UC3, cv::Scalar::all(114));
+    cv::resize(frame, padded(cv::Rect(xpad, ypad, w, h)), {w, h});
+    net.setInput(cv::dnn::blobFromImage(padded, 1./255, {}, {}, true));
+    cv::Mat out = net.forward();
+    if (out.type() != CV_32F || out.dims != 3 || out.size[0] != 1 || out.size[2] != 6)
+        throw std::runtime_error("Expected float32 YOLO26 [1,N,6] detections");
+    Result result{frame.size()};
+    for (int i = 0; i < out.size[1]; ++i) {
+        const float* row = out.ptr<float>(0,i);
+        if (!(row[4] >= 0.25f)) continue;
+        const bool weed = row[5] == 1;
+        auto pixel = [](float value, int pad, int resized, int original) {
+            return std::clamp(cvRound((value-pad)*original/resized), 0, original);
+        };
+        int x = pixel(row[0], xpad, w, frame.cols), y = pixel(row[1], ypad, h, frame.rows);
+        int bw = pixel(row[2], xpad, w, frame.cols)-x, bh = pixel(row[3], ypad, h, frame.rows)-y;
+        if (bw <= 0 || bh <= 0) continue;
+        if (weed && isInSprayZone(frame.rows, y, bh, cfg.zoneTopPercent, cfg.zoneBottomPercent))
+            result.mask |= getSectorMask(frame.cols,x,y,bw,bh,cfg.sectorOverlapPercent,cfg.sectorCount);
+        result.detections.push_back({{x,y,bw,bh}, weed, row[4]});
+    }
+    return result;
+}
+
+static void draw(cv::Mat& frame, const Result& result, const Config& cfg) {
+    for (const auto& d : result.detections) {
+        cv::Scalar color = d.weed ? cv::Scalar(0,80,255) : cv::Scalar(0,210,100);
+        cv::rectangle(frame, d.box, color, 2);
+        std::ostringstream label;
+        label << (d.weed ? "weed " : "crop ") << std::fixed << std::setprecision(2) << d.confidence;
+        cv::putText(frame,label.str(),{d.box.x,std::max(18,d.box.y-4)},cv::FONT_HERSHEY_SIMPLEX,0.55,color,2);
+    }
+    int top = cvRound(frame.rows*cfg.zoneTopPercent/100);
+    int bottom = cvRound(frame.rows*cfg.zoneBottomPercent/100);
+    for (int y : {top,bottom})
+        cv::line(frame,{0,y},{frame.cols-1,y},{0,180,255},2);
+    for (int s = 0; s < cfg.sectorCount; ++s) {
+        int x = frame.cols*s/cfg.sectorCount;
+        if (s) cv::line(frame,{x,0},{x,frame.rows-1},{255,220,0},2);
+        bool active = (result.mask & (1u<<s)) != 0;
+        const cv::Point lamp(frame.cols - 18 - 30*(cfg.sectorCount-1-s), 48);
+        cv::circle(frame,lamp,12,cv::Scalar::all(30),-1,cv::LINE_AA);
+        cv::circle(frame,lamp,9,active ? cv::Scalar(35,230,35) : cv::Scalar(25,25,230),-1,cv::LINE_AA);
+        std::string label = "S" + std::to_string(s+1) + (active ? " ACTIVE" : "");
+        cv::putText(frame,label,{x+5,25},cv::FONT_HERSHEY_SIMPLEX,0.65,
+                    active ? cv::Scalar(0,80,255) : cv::Scalar(255,220,0),2);
+    }
+}
+
+static int findRealSenseRgb() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ICreateDevEnum> devices;
+    if (FAILED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(devices.GetAddressOf()))))
+        throw std::runtime_error("Cannot enumerate DirectShow devices");
+    ComPtr<IEnumMoniker> list;
+    if (devices->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &list, 0) != S_OK)
+        throw std::runtime_error("No DirectShow cameras found");
+    ComPtr<IMoniker> device;
+    for (int index = 0; list->Next(1, device.ReleaseAndGetAddressOf(), nullptr) == S_OK; ++index) {
+        ComPtr<IPropertyBag> bag;
+        if (FAILED(device->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(bag.GetAddressOf()))))
+            continue;
+        VARIANT path;
+        VariantInit(&path);
+        bag->Read(L"DevicePath", &path, nullptr);
+        std::wstring id = path.vt == VT_BSTR ? path.bstrVal : L"";
+        VariantClear(&path);
+        std::transform(id.begin(), id.end(), id.begin(), [](wchar_t c) { return std::towlower(c); });
+        if (id.find(L"vid_8086&pid_0b5c&mi_03") != std::wstring::npos)
+            return index;
+    }
+    throw std::runtime_error("Intel RealSense D455 RGB not found. Check its USB connection.");
+}
+int main(int argc, char** argv) try {
+    Config cfg;
+    if (!loadConfig("spray_config.txt",cfg)) return 1;
+    cv::setNumThreads(std::max(1, cv::getNumberOfCPUs()-1));
+    auto net = cv::dnn::readNetFromONNX("models/weed_crop_v2.2.onnx");
+    if (argc == 3 && std::string(argv[1]) == "--check") {
+        auto frame = cv::imread(argv[2]);
+        if (frame.empty()) throw std::runtime_error("Cannot read test image");
+        draw(frame,detect(frame,net,cfg),cfg);
+        std::cout << "Inference and overlay OK\n";
+        return 0;
+    }
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) throw std::runtime_error("COM initialization failed");
+    struct ComScope {
+        bool initialized;
+        ~ComScope() { if (initialized) CoUninitialize(); }
+    } com{SUCCEEDED(init)};
+    const int index = findRealSenseRgb();
+    cv::VideoCapture cap(index,cv::CAP_DSHOW);
+    if (!cap.isOpened()) throw std::runtime_error("Cannot open Intel RealSense D455 RGB");
+    std::cout << "Camera: Intel RealSense D455 RGB (DirectShow " << index << ")\n";
+    cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('Y','U','Y','2'));
+    cap.set(cv::CAP_PROP_FRAME_WIDTH,640);
+    cap.set(cv::CAP_PROP_FRAME_HEIGHT,480);
+    cap.set(cv::CAP_PROP_FPS,60);
+    cv::Mat raw;
+    auto readColor = [&] {
+        if (!cap.read(raw) || raw.empty() || raw.type() != CV_8UC3)
+            throw std::runtime_error("Camera did not supply a BGR frame");
+    };
+    cv::Mat previous;
+    bool receiving = false;
+    for (int i = 0; i < 12; ++i) {
+        readColor();
+        if (!previous.empty() && cv::norm(raw, previous, cv::NORM_INF) > 0) {
+            receiving = true;
+            break;
+        }
+        raw.copyTo(previous);
+    }
+    if (!receiving)
+        throw std::runtime_error("D455 RGB stream is frozen. Reconnect directly to USB 3.x with a SuperSpeed cable and retry.");
+    if (argc == 2 && std::string(argv[1]) == "--check-camera") {
+        for (int i = 0; i < 15; ++i) readColor();
+        const auto start = std::chrono::steady_clock::now();
+        int changed = 0;
+        raw.copyTo(previous);
+        for (int i = 0; i < 120; ++i) {
+            readColor();
+            if (cv::norm(raw,previous,cv::NORM_INF) > 0) ++changed;
+            raw.copyTo(previous);
+        }
+        double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+        std::cout << "Camera: " << 120/seconds << " frames/s; "
+                  << changed/seconds << " changed frames/s\n";
+        cv::Mat frame;
+        cv::flip(raw,frame,1);
+        draw(frame,detect(frame,net,cfg),cfg);
+        std::cout << "RGB frame and inference OK: " << frame.cols << "x" << frame.rows << "\n";
+        return 0;
+    }
+    const char* title = "YOLO26 | crop and weed";
+    cv::namedWindow(title,cv::WINDOW_NORMAL);
+    using namespace std::chrono;
+    std::future<Result> pending;
+    SerialPort serial;
+    const bool valves = argc == 3 && std::string(argv[1]) == "--port";
+    if (valves && (cfg.sectorCount != 3 || !serial.open(argv[2]) || !serial.sendSectorBits(0)))
+        throw std::runtime_error("Valve control requires three sectors and an available COM port");
+    steady_clock::time_point captured;
+    Result latest;
+    int frames = 0, detections = 0;
+    auto since = steady_clock::now();
+    std::string rates;
+    cv::Mat frame;
+    for (;;) {
+        readColor();
+        cv::flip(raw,frame,1);
+        if (pending.valid() && pending.wait_for(milliseconds(0)) == std::future_status::ready) {
+            latest = pending.get();
+            if (valves && !serial.sendSectorBits(steady_clock::now()-captured < milliseconds(750) ? latest.mask : 0))
+                throw std::runtime_error("Valve serial write failed");
+            ++detections;
+        }
+        if (!pending.valid()) {
+            captured = steady_clock::now();
+            pending = std::async(std::launch::async, [snapshot = frame.clone(), &net, &cfg] {
+                return detect(snapshot,net,cfg);
+            });
+        }
+        if (latest.size != frame.size()) latest = {};
+        draw(frame,latest,cfg);
+        ++frames;
+        const auto now = steady_clock::now();
+        const double elapsed = duration<double>(now-since).count();
+        if (elapsed >= 1) {
+            std::ostringstream text;
+            text << std::fixed << std::setprecision(1) << "Video " << frames/elapsed
+                 << " fps | YOLO " << detections/elapsed << " fps";
+            rates = text.str();
+            frames = detections = 0;
+            since = now;
+        }
+        cv::putText(frame,rates,{8,frame.rows-12},cv::FONT_HERSHEY_SIMPLEX,0.6,cv::Scalar::all(0),3);
+        cv::putText(frame,rates,{8,frame.rows-12},cv::FONT_HERSHEY_SIMPLEX,0.6,cv::Scalar::all(255),1);
+        cv::imshow(title,frame);
+        int key = cv::waitKey(1);
+        if (key == 27 || key == 'q' || key == 'Q' || cv::getWindowProperty(title,cv::WND_PROP_VISIBLE)<1) {
+            if (valves) serial.sendSectorBits(0);
+            break;
+        }
+    }
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}
+
+
+
+
+
+
+
+
