@@ -87,7 +87,10 @@ static void draw(cv::Mat& frame, const Result& result, const Config& cfg) {
     }
 }
 
-static int findRealSenseRgb() {
+struct Camera { int index; std::wstring name; int priority; bool realSense; };
+
+static std::vector<Camera> listCameras() {
+    std::vector<Camera> cameras;
     using Microsoft::WRL::ComPtr;
     ComPtr<ICreateDevEnum> devices;
     if (FAILED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER,
@@ -107,10 +110,24 @@ static int findRealSenseRgb() {
         std::wstring id = path.vt == VT_BSTR ? path.bstrVal : L"";
         VariantClear(&path);
         std::transform(id.begin(), id.end(), id.begin(), [](wchar_t c) { return std::towlower(c); });
-        if (id.find(L"vid_8086&pid_0b5c&mi_03") != std::wstring::npos)
-            return index;
+        VARIANT value;
+        VariantInit(&value);
+        bag->Read(L"FriendlyName", &value, nullptr);
+        std::wstring name = value.vt == VT_BSTR ? value.bstrVal : L"Camera";
+        VariantClear(&value);
+        std::wstring lower = name;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c){ return std::towlower(c); });
+        bool rgb = id.find(L"vid_8086&pid_0b5c&mi_03") != std::wstring::npos;
+        bool internal = id.find(L"vid_3196&pid_0244") != std::wstring::npos ||
+            lower.find(L"integrated") != lower.npos || lower.find(L"built-in") != lower.npos;
+        bool auxiliary = lower.find(L"depth") != lower.npos || lower.find(L"infrared") != lower.npos ||
+            lower.find(L"virtual") != lower.npos || lower.find(L"ir camera") != lower.npos;
+        cameras.push_back({index,name,rgb ? 0 : auxiliary ? 3 : internal ? 2 : 1,rgb});
     }
-    throw std::runtime_error("Intel RealSense D455 RGB not found. Check its USB connection.");
+    std::stable_sort(cameras.begin(), cameras.end(), [](const Camera& a, const Camera& b){
+        return a.priority < b.priority;
+    });
+    return cameras;
 }
 int main(int argc, char** argv) try {
     Config cfg;
@@ -130,32 +147,61 @@ int main(int argc, char** argv) try {
         bool initialized;
         ~ComScope() { if (initialized) CoUninitialize(); }
     } com{SUCCEEDED(init)};
-    const int index = findRealSenseRgb();
-    cv::VideoCapture cap(index,cv::CAP_DSHOW);
-    if (!cap.isOpened()) throw std::runtime_error("Cannot open Intel RealSense D455 RGB");
-    std::cout << "Camera: Intel RealSense D455 RGB (DirectShow " << index << ")\n";
-    cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('Y','U','Y','2'));
-    cap.set(cv::CAP_PROP_FRAME_WIDTH,640);
-    cap.set(cv::CAP_PROP_FRAME_HEIGHT,480);
-    cap.set(cv::CAP_PROP_FPS,60);
+    int selected = -1;
+    bool listing = false, check = false;
+    std::string port;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--camera" && i+1 < argc) {
+            std::string number = argv[++i];
+            if (number.empty() || number.find_first_not_of("0123456789") != number.npos)
+                throw std::runtime_error("--camera requires a device number");
+            selected = std::stoi(number);
+        } else if (arg == "--port" && i+1 < argc) port = argv[++i];
+        else if (arg == "--list-cameras") listing = true;
+        else if (arg == "--check-camera") check = true;
+        else throw std::runtime_error("Unknown or incomplete option: " + arg);
+    }
+    auto cameras = listCameras();
+    cv::VideoCapture cap;
     cv::Mat raw;
+    for (const auto& camera : cameras) {
+        if (listing) {
+            std::wcout << camera.index << L"  " << camera.name << std::endl;
+            continue;
+        }
+        if (selected >= 0 ? selected != camera.index : camera.priority == 3) continue;
+        try {
+            if (!cap.open(camera.index,cv::CAP_DSHOW)) continue;
+            if (camera.realSense) {
+                cap.set(cv::CAP_PROP_FOURCC,cv::VideoWriter::fourcc('Y','U','Y','2'));
+                cap.set(cv::CAP_PROP_FRAME_WIDTH,640);
+                cap.set(cv::CAP_PROP_FRAME_HEIGHT,480);
+                cap.set(cv::CAP_PROP_FPS,60);
+            }
+            cv::Mat prior;
+            for (int i = 0; i < 12; ++i) {
+                if (!cap.read(raw) || raw.empty() || raw.type() != CV_8UC3) break;
+                if (!camera.realSense || (!prior.empty() && cv::norm(raw,prior,cv::NORM_INF)>0)) {
+                    std::wcout << L"Camera " << camera.index << L": " << camera.name << std::endl;
+                    break;
+                }
+                raw.copyTo(prior);
+                raw.release();
+            }
+            if (!raw.empty() && raw.type() == CV_8UC3) break;
+        } catch (const cv::Exception& e) { std::cerr << e.what() << std::endl; }
+        cap.release();
+        raw.release();
+    }
+    if (listing) return 0;
+    if (!cap.isOpened() || raw.empty()) throw std::runtime_error("No usable camera. See --list-cameras.");
     auto readColor = [&] {
         if (!cap.read(raw) || raw.empty() || raw.type() != CV_8UC3)
             throw std::runtime_error("Camera did not supply a BGR frame");
     };
     cv::Mat previous;
-    bool receiving = false;
-    for (int i = 0; i < 12; ++i) {
-        readColor();
-        if (!previous.empty() && cv::norm(raw, previous, cv::NORM_INF) > 0) {
-            receiving = true;
-            break;
-        }
-        raw.copyTo(previous);
-    }
-    if (!receiving)
-        throw std::runtime_error("D455 RGB stream is frozen. Reconnect directly to USB 3.x with a SuperSpeed cable and retry.");
-    if (argc == 2 && std::string(argv[1]) == "--check-camera") {
+    if (check) {
         for (int i = 0; i < 15; ++i) readColor();
         const auto start = std::chrono::steady_clock::now();
         int changed = 0;
@@ -179,8 +225,8 @@ int main(int argc, char** argv) try {
     using namespace std::chrono;
     std::future<Result> pending;
     SerialPort serial;
-    const bool valves = argc == 3 && std::string(argv[1]) == "--port";
-    if (valves && (cfg.sectorCount != 3 || !serial.open(argv[2]) || !serial.sendSectorBits(0)))
+    const bool valves = !port.empty();
+    if (valves && (cfg.sectorCount != 3 || !serial.open(port) || !serial.sendSectorBits(0)))
         throw std::runtime_error("Valve control requires three sectors and an available COM port");
     steady_clock::time_point captured;
     Result latest;
@@ -230,6 +276,7 @@ int main(int argc, char** argv) try {
     std::cerr << e.what() << '\n';
     return 1;
 }
+
 
 
 
