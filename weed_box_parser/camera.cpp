@@ -148,7 +148,7 @@ int main(int argc, char** argv) try {
         ~ComScope() { if (initialized) CoUninitialize(); }
     } com{SUCCEEDED(init)};
     int selected = -1;
-    bool listing = false, check = false;
+    bool listing = false, check = false, all = false;
     std::string port;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -158,19 +158,33 @@ int main(int argc, char** argv) try {
                 throw std::runtime_error("--camera requires a device number");
             selected = std::stoi(number);
         } else if (arg == "--port" && i+1 < argc) port = argv[++i];
+        else if (arg == "--all-cameras") all = true;
         else if (arg == "--list-cameras") listing = true;
         else if (arg == "--check-camera") check = true;
         else throw std::runtime_error("Unknown or incomplete option: " + arg);
     }
     auto cameras = listCameras();
-    cv::VideoCapture cap;
-    cv::Mat raw;
+    using namespace std::chrono;
+    struct Stream {
+        cv::VideoCapture cap;
+        cv::Mat raw, frame;
+        std::string title, rates;
+        Result latest;
+        steady_clock::time_point sampled{}, resultTime{};
+        int frames = 0, detections = 0;
+    };
+    if (all && selected >= 0) throw std::runtime_error("Choose --all-cameras or --camera");
+    if (all) std::sort(cameras.begin(),cameras.end(),[](const Camera& a,const Camera& b){return a.index < b.index;});
+    std::vector<Stream> streams;
     for (const auto& camera : cameras) {
         if (listing) {
             std::wcout << camera.index << L"  " << camera.name << std::endl;
             continue;
         }
         if (selected >= 0 ? selected != camera.index : camera.priority == 3) continue;
+        Stream stream;
+        auto& cap = stream.cap;
+        auto& raw = stream.raw;
         try {
             if (!cap.open(camera.index,cv::CAP_DSHOW)) continue;
             if (camera.realSense) {
@@ -189,93 +203,129 @@ int main(int argc, char** argv) try {
                 raw.copyTo(prior);
                 raw.release();
             }
-            if (!raw.empty() && raw.type() == CV_8UC3) break;
+            if (!raw.empty() && raw.type() == CV_8UC3) {
+                stream.title = "YOLO26 | Camera " + std::to_string(camera.index);
+                streams.push_back(std::move(stream));
+                if (!all) break;
+                continue;
+            }
         } catch (const cv::Exception& e) { std::cerr << e.what() << std::endl; }
         cap.release();
         raw.release();
     }
     if (listing) return 0;
-    if (!cap.isOpened() || raw.empty()) throw std::runtime_error("No usable camera. See --list-cameras.");
-    auto readColor = [&] {
-        if (!cap.read(raw) || raw.empty() || raw.type() != CV_8UC3)
-            throw std::runtime_error("Camera did not supply a BGR frame");
-    };
-    cv::Mat previous;
+    if (streams.empty()) throw std::runtime_error("No usable camera. See --list-cameras.");
     if (check) {
-        for (int i = 0; i < 15; ++i) readColor();
-        const auto start = std::chrono::steady_clock::now();
-        int changed = 0;
-        raw.copyTo(previous);
-        for (int i = 0; i < 120; ++i) {
-            readColor();
-            if (cv::norm(raw,previous,cv::NORM_INF) > 0) ++changed;
-            raw.copyTo(previous);
+        for (auto& s : streams) {
+            auto start = steady_clock::now();
+            for (int i = 0; i < 120; ++i)
+                if (!s.cap.read(s.raw) || s.raw.empty()) throw std::runtime_error("Missing camera frame");
+            double seconds = duration<double>(steady_clock::now()-start).count();
+            cv::flip(s.raw,s.frame,1);
+            draw(s.frame,detect(s.frame,net,cfg),cfg);
+            std::cout << s.title << ": " << 120/seconds << " fps, inference OK\n";
         }
-        double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        std::cout << "Camera: " << 120/seconds << " frames/s; "
-                  << changed/seconds << " changed frames/s\n";
-        cv::Mat frame;
-        cv::flip(raw,frame,1);
-        draw(frame,detect(frame,net,cfg),cfg);
-        std::cout << "RGB frame and inference OK: " << frame.cols << "x" << frame.rows << "\n";
         return 0;
     }
-    const char* title = "YOLO26 | crop and weed";
-    cv::namedWindow(title,cv::WINDOW_NORMAL);
-    using namespace std::chrono;
-    std::future<Result> pending;
+    std::string zeros(streams.size()*cfg.sectorCount,'0'), lastBits = zeros;
     SerialPort serial;
-    const bool valves = !port.empty();
-    if (valves && (cfg.sectorCount != 3 || !serial.open(port) || !serial.sendSectorBits(0)))
-        throw std::runtime_error("Valve control requires three sectors and an available COM port");
-    steady_clock::time_point captured;
-    Result latest;
-    int frames = 0, detections = 0;
-    auto since = steady_clock::now();
-    std::string rates;
-    cv::Mat frame;
+    if (port.empty()) std::cout << "Preview only (no COM port). For valves use --all-cameras --port COM18" << std::endl;
+    else {
+        std::cout << port << ": " << zeros.size() << " output bits" << std::endl;
+        if (zeros.size() != 6) std::cerr << "Installed six-output sketch requires 6 bits; verify camera count and sector_count." << std::endl;
+    }
+    if (!port.empty() && (!serial.open(port) || !serial.sendBits(zeros)))
+        throw std::runtime_error("Cannot initialize valve serial port");
+    for (size_t i = 0; i < streams.size(); ++i) {
+        auto& s = streams[i];
+        cv::namedWindow(s.title,cv::WINDOW_NORMAL);
+        if (streams.size()>1) {
+            cv::resizeWindow(s.title,480,360);
+            cv::moveWindow(s.title,int(i%2)*500,int(i/2)*410);
+        }
+        std::cout << s.title << " -> positions " << i*cfg.sectorCount+1 << ".." << (i+1)*cfg.sectorCount << std::endl;
+    }
+    std::future<Result> pending;
+    std::string incoming, lastAck;
+    size_t next = 0, running = 0;
+    steady_clock::time_point lastSend{}, since = steady_clock::now();
     for (;;) {
-        readColor();
-        cv::flip(raw,frame,1);
+        for (auto& s : streams) {
+            if (!s.cap.read(s.raw) || s.raw.empty() || s.raw.type()!=CV_8UC3) {
+                if (!port.empty()) serial.sendBits(zeros);
+                throw std::runtime_error(s.title + " lost video");
+            }
+            s.sampled = steady_clock::now();
+            cv::flip(s.raw,s.frame,1);
+            ++s.frames;
+        }
         if (pending.valid() && pending.wait_for(milliseconds(0)) == std::future_status::ready) {
-            latest = pending.get();
-            if (valves && !serial.sendSectorBits(steady_clock::now()-captured < milliseconds(750) ? latest.mask : 0))
-                throw std::runtime_error("Valve serial write failed");
-            ++detections;
+            auto& s = streams[running];
+            s.latest = pending.get();
+            s.resultTime = steady_clock::now();
+            ++s.detections;
         }
         if (!pending.valid()) {
-            captured = steady_clock::now();
-            pending = std::async(std::launch::async, [snapshot = frame.clone(), &net, &cfg] {
+            running = next;
+            next = (next+1)%streams.size();
+
+            pending = std::async(std::launch::async,[snapshot=streams[running].frame.clone(),&net,&cfg] {
                 return detect(snapshot,net,cfg);
             });
         }
-        if (latest.size != frame.size()) latest = {};
-        draw(frame,latest,cfg);
-        ++frames;
-        const auto now = steady_clock::now();
-        const double elapsed = duration<double>(now-since).count();
-        if (elapsed >= 1) {
-            std::ostringstream text;
-            text << std::fixed << std::setprecision(1) << "Video " << frames/elapsed
-                 << " fps | YOLO " << detections/elapsed << " fps";
-            rates = text.str();
-            frames = detections = 0;
-            since = now;
+        auto now = steady_clock::now();
+        double elapsed = duration<double>(now-since).count();
+        std::string bits = zeros;
+        for (size_t i = 0; i < streams.size(); ++i) {
+            auto& s = streams[i];
+            if (s.latest.size != s.frame.size() || now-s.resultTime >= milliseconds(750)) s.latest = {};
+            for (int j = 0; j < cfg.sectorCount; ++j)
+                if (s.latest.mask & (1u<<j)) bits[i*cfg.sectorCount+j] = '1';
+            draw(s.frame,s.latest,cfg);
+            if (elapsed >= 1) {
+                std::ostringstream text;
+                text << std::fixed << std::setprecision(1) << "Video " << s.frames/elapsed
+                     << " fps | YOLO " << s.detections/elapsed << " fps";
+                s.rates = text.str();
+                s.frames = s.detections = 0;
+            }
+            cv::putText(s.frame,s.rates,{8,s.frame.rows-12},cv::FONT_HERSHEY_SIMPLEX,0.6,cv::Scalar::all(255),1);
+            cv::imshow(s.title,s.frame);
         }
-        cv::putText(frame,rates,{8,frame.rows-12},cv::FONT_HERSHEY_SIMPLEX,0.6,cv::Scalar::all(0),3);
-        cv::putText(frame,rates,{8,frame.rows-12},cv::FONT_HERSHEY_SIMPLEX,0.6,cv::Scalar::all(255),1);
-        cv::imshow(title,frame);
+        if (elapsed >= 1) since = now;
+        if (!port.empty() && (bits!=lastBits || now-lastSend>=milliseconds(200))) {
+            if (!serial.sendBits(bits)) throw std::runtime_error("Valve serial write failed");
+            if (bits != lastBits) std::cout << port << " TX " << bits << std::endl;
+            lastBits = bits;
+            lastSend = now;
+        }
+        if (!port.empty()) {
+            incoming += serial.readAvailable();
+            size_t end;
+            while ((end = incoming.find('\n')) != std::string::npos) {
+                auto reply = incoming.substr(0,end);
+                incoming.erase(0,end+1);
+                if (!reply.empty() && reply.back() == '\r') reply.pop_back();
+                if (reply.rfind("ACK ",0)==0 && reply!=lastAck) {
+                    std::cout << port << " RX " << reply << std::endl;
+                    lastAck = reply;
+                }
+            }
+            if (incoming.size()>1024) incoming.clear();
+        }
         int key = cv::waitKey(1);
-        if (key == 27 || key == 'q' || key == 'Q' || cv::getWindowProperty(title,cv::WND_PROP_VISIBLE)<1) {
-            if (valves) serial.sendSectorBits(0);
-            break;
-        }
+        bool closed = std::any_of(streams.begin(),streams.end(),[](const Stream& s){
+            return cv::getWindowProperty(s.title,cv::WND_PROP_VISIBLE)<1;
+        });
+        if (closed || key==27 || key=='q' || key=='Q') break;
     }
+    if (!port.empty()) serial.sendBits(zeros);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
 }
+
 
 
 

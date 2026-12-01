@@ -1,3 +1,4 @@
+#include <stdexcept>
 #define WIN32_LEAN_AND_MEAN
 #include "serial_port.h"
 
@@ -35,7 +36,7 @@ bool SerialPort::open(const std::string& port, DWORD baud) {
     dcb.fParity = FALSE;
     dcb.fOutxCtsFlow = FALSE;
     dcb.fOutxDsrFlow = FALSE;
-    dcb.fDtrControl = DTR_CONTROL_DISABLE;
+    dcb.fDtrControl = DTR_CONTROL_ENABLE;
     dcb.fRtsControl = RTS_CONTROL_DISABLE;
     dcb.fOutX = FALSE;
     dcb.fInX = FALSE;
@@ -76,10 +77,16 @@ void SerialPort::close() {
     }
 }
 
-bool SerialPort::sendSectorBits(std::uint8_t mask) {
-    if (handle_ == INVALID_HANDLE_VALUE || mask > 7) return false;
-    char line[] = "000\n";
-    for (unsigned i = 0; i < 3; ++i) line[i] += (mask >> i) & 1;
+bool SerialPort::sendBits(const std::string& bits) {
+    std::string line = bits + "\n";
     DWORD written = 0;
-    return WriteFile(handle_, line, 4, &written, nullptr) && written == 4;
+    return WriteFile(handle_,line.data(),static_cast<DWORD>(line.size()),&written,nullptr) && written==line.size();
+}
+
+std::string SerialPort::readAvailable() {
+    char bytes[256];
+    DWORD count = 0;
+    if (!ReadFile(handle_, bytes, sizeof(bytes), &count, nullptr))
+        throw std::runtime_error("Cannot read ESP32 acknowledgement");
+    return std::string(bytes,count);
 }
