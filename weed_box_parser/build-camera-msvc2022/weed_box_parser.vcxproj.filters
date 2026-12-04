@@ -1,0 +1,25 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="C:\Users\fang\Desktop\study\DSTU_work\platform_brain\weed_box_parser\main.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\Users\fang\Desktop\study\DSTU_work\platform_brain\weed_box_parser\sectors.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\Users\fang\Desktop\study\DSTU_work\platform_brain\weed_box_parser\spray_zone.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\Users\fang\Desktop\study\DSTU_work\platform_brain\weed_box_parser\serial_port.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\fang\Desktop\study\DSTU_work\platform_brain\weed_box_parser\CMakeLists.txt" />
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="Source Files">
+      <UniqueIdentifier>{614C813E-D025-32E8-AE92-AB8A82F4A684}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

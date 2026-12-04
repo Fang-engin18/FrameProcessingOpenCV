@@ -7,6 +7,7 @@
 #include "sectors.h"
 #include "spray_zone.h"
 #include <opencv2/dnn.hpp>
+#include <openvino/openvino.hpp>
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -32,7 +33,7 @@ struct Result {
     std::vector<Detection> detections;
 };
 
-static Result detect(const cv::Mat& frame, cv::dnn::Net& net, const Config& cfg) {
+static Result detect(const cv::Mat& frame, ov::InferRequest& net, const Config& cfg) {
     constexpr int size = 640;
     const double scale = double(size) / std::max(frame.cols, frame.rows);
     const int w = std::max(1, cvRound(frame.cols * scale));
@@ -40,15 +41,37 @@ static Result detect(const cv::Mat& frame, cv::dnn::Net& net, const Config& cfg)
     const int xpad = (size - w)/2, ypad = (size - h)/2;
     cv::Mat padded(size, size, CV_8UC3, cv::Scalar::all(114));
     cv::resize(frame, padded(cv::Rect(xpad, ypad, w, h)), {w, h});
-    net.setInput(cv::dnn::blobFromImage(padded, 1./255, {}, {}, true));
-    cv::Mat out = net.forward();
-    if (out.type() != CV_32F || out.dims != 3 || out.size[0] != 1 || out.size[2] != 6)
-        throw std::runtime_error("Expected float32 YOLO26 [1,N,6] detections");
+    cv::Mat blob = cv::dnn::blobFromImage(padded, 1./255, {}, {}, true);
+    auto input = net.get_input_tensor();
+    std::copy_n(blob.ptr<float>(),blob.total(),input.data<float>());
+    net.infer();
+    auto output = net.get_output_tensor();
+    const auto shape = output.get_shape();
+    if (output.get_element_type() != ov::element::f32 || shape.size()!=3 || shape[0]!=1 || shape[1]!=6)
+        throw std::runtime_error("Expected float32 YOLO output [1,6,N]");
+    int dims[] = {1,6,static_cast<int>(shape[2])};
+    cv::Mat out(3,dims,CV_32F,output.data<float>());
+    if (out.type() != CV_32F || out.dims != 3 || out.size[0] != 1 || out.size[1] != 6)
+        throw std::runtime_error("Expected YOLO output [1,6,N]");
+    std::vector<cv::Rect2d> boxes;
+    std::vector<float> scores;
+    std::vector<int> classes;
+    for (int i = 0; i < out.size[2]; ++i) {
+        float crop = out.ptr<float>(0,4)[i], weed = out.ptr<float>(0,5)[i];
+        float score = std::max(crop,weed);
+        if (!(score >= 0.25f)) continue;
+        float wBox = out.ptr<float>(0,2)[i], hBox = out.ptr<float>(0,3)[i];
+        boxes.emplace_back(out.ptr<float>(0,0)[i]-wBox/2, out.ptr<float>(0,1)[i]-hBox/2, wBox,hBox);
+        scores.push_back(score);
+        classes.push_back(weed > crop);
+    }
+    std::vector<int> kept;
+    cv::dnn::NMSBoxesBatched(boxes,scores,classes,0.f,0.45f,kept);
     Result result{frame.size()};
-    for (int i = 0; i < out.size[1]; ++i) {
-        const float* row = out.ptr<float>(0,i);
-        if (!(row[4] >= 0.25f)) continue;
-        const bool weed = row[5] == 1;
+    for (int i : kept) {
+        const auto& box = boxes[i];
+        const float row[] = {float(box.x),float(box.y),float(box.x+box.width),float(box.y+box.height),scores[i]};
+        const bool weed = classes[i] == 1;
         auto pixel = [](float value, int pad, int resized, int original) {
             return std::clamp(cvRound((value-pad)*original/resized), 0, original);
         };
@@ -133,7 +156,11 @@ int main(int argc, char** argv) try {
     Config cfg;
     if (!loadConfig("spray_config.txt",cfg)) return 1;
     cv::setNumThreads(std::max(1, cv::getNumberOfCPUs()-1));
-    auto net = cv::dnn::readNetFromONNX("models/weed_crop_v2.2.onnx");
+    ov::Core core;
+    auto model = core.compile_model("models/weed_crop_v2.2_quality_int8.onnx","CPU");
+    if (model.input().get_shape() != ov::Shape{1,3,640,640} || model.input().get_element_type()!=ov::element::f32)
+        throw std::runtime_error("Expected float32 input [1,3,640,640]");
+    auto net = model.create_infer_request();
     if (argc == 3 && std::string(argv[1]) == "--check") {
         auto frame = cv::imread(argv[2]);
         if (frame.empty()) throw std::runtime_error("Cannot read test image");
@@ -229,13 +256,17 @@ int main(int argc, char** argv) try {
     }
     std::string zeros(streams.size()*cfg.sectorCount,'0'), lastBits = zeros;
     SerialPort serial;
-    if (port.empty()) std::cout << "Preview only (no COM port). For valves use --all-cameras --port COM18" << std::endl;
-    else {
-        std::cout << port << ": " << zeros.size() << " output bits" << std::endl;
-        if (zeros.size() != 6) std::cerr << "Installed six-output sketch requires 6 bits; verify camera count and sector_count." << std::endl;
+    if (!port.empty()) {
+        if (zeros.size() != 6) {
+            std::cerr << "Valve control requires 6 sectors; available: " << zeros.size() << "\n";
+            port.clear();
+        } else if (!serial.open(port) || !serial.sendBits(zeros)) {
+            serial.close();
+            port.clear();
+        }
     }
-    if (!port.empty() && (!serial.open(port) || !serial.sendBits(zeros)))
-        throw std::runtime_error("Cannot initialize valve serial port");
+    if (port.empty()) std::cout << "Preview only - valve control disabled" << std::endl;
+    else std::cout << port << ": " << zeros.size() << " output bits" << std::endl;
     for (size_t i = 0; i < streams.size(); ++i) {
         auto& s = streams[i];
         cv::namedWindow(s.title,cv::WINDOW_NORMAL);

@@ -14,8 +14,8 @@
 # EXTERNAL cache entries
 ########################
 
-//Build webcam detector using OpenCV 5
-BUILD_WEED_CAMERA:BOOL=ON
+//No help, variable specified on the command line.
+BUILD_WEED_CAMERA:UNINITIALIZED=ON
 
 //Path to a program.
 CMAKE_AR:FILEPATH=C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/lib.exe

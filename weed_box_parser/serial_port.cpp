@@ -12,8 +12,13 @@ bool SerialPort::open(const std::string& port, DWORD baud) {
     handle_ = CreateFileA(device.c_str(), GENERIC_READ | GENERIC_WRITE,
                           0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (handle_ == INVALID_HANDLE_VALUE) {
-        std::cerr << "Cannot open " << port << " (Windows error " << GetLastError()
-                  << "). Close Arduino Serial Monitor.\n";
+        const DWORD error = GetLastError();
+        std::cerr << "Cannot open " << port << " (Windows error " << error << "). ";
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            std::cerr << "Port not found. Check USB connection and COM number.";
+        else if (error == ERROR_ACCESS_DENIED)
+            std::cerr << "Access denied. Close applications using the port.";
+        std::cerr << "\n";
         return false;
     }
     if (!SetupComm(handle_, 4096, 4096)) {

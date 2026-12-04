@@ -1,0 +1,14 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project>
+  <ProjectOutputs>
+    <ProjectOutput>
+      <FullPath>C:\Users\fang\Desktop\study\DSTU_work\platform_brain\weed_box_parser\build-camera-msvc2022\x64\Release\weed_camera_preview</FullPath>
+    </ProjectOutput>
+    <ProjectOutput>
+      <FullPath>C:\Users\fang\Desktop\study\DSTU_work\platform_brain\weed_box_parser\build-camera-msvc2022\Release\weed_camera_preview.exe</FullPath>
+    </ProjectOutput>
+  </ProjectOutputs>
+  <ContentFiles />
+  <SatelliteDlls />
+  <NonRecipeFileRefs />
+</Project>
